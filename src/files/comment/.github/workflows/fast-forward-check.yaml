@@ -1,0 +1,128 @@
+name: Fast-forward check
+
+# On a pull request release/* -> __DEFAULT_BRANCH__: creates the "Fast-forward" check run, neutral
+# (grey), which says how to merge: comment `/fast-forward` or `/merge` (fast-forward.yaml).
+# On any other pull request to __DEFAULT_BRANCH__: a failing check run (it can never be merged).
+# A pull request retargeted from __DEFAULT_BRANCH__ to another branch: the check run is skipped.
+# Pull requests to other branches (features into a release) get nothing.
+# Merging into __DEFAULT_BRANCH__ is blocked by the "Restrict updates" rule, not by this check.
+# Created with the App token, so that fast-forward.yaml finds it (app_id) and completes it.
+# pull_request_target runs the workflow of the default branch, and nothing of the pull request
+# is checked out.
+
+on:
+    pull_request_target:
+        types: [ opened, reopened, synchronize, edited, ready_for_review ]
+
+concurrency:
+    group: fast-forward-check-${{ github.event.pull_request.number }}
+    cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+    # No environment here, so that the pull requests that get no check run create no deployment
+    decide:
+        if: ${{ github.event.action != 'edited' || github.event.changes.base != null }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        outputs:
+            conclusion: ${{ steps.decide.outputs.conclusion }}
+            title: ${{ steps.decide.outputs.title }}
+            summary: ${{ steps.decide.outputs.summary }}
+        steps:
+            -
+                id: decide
+                env:
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    ACTION: ${{ github.event.action }}
+                    FROM_BASE: ${{ github.event.changes.base.ref.from }}
+                    HEAD_REF: ${{ github.event.pull_request.head.ref }}
+                    HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+                    BASE_REF: ${{ github.event.pull_request.base.ref }}
+                run: |
+                    set -euo pipefail
+
+                    conclusion=''
+                    title=''
+                    summary=''
+
+                    if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]
+                    then
+                        if [ "$ACTION" = edited ] && [ "$FROM_BASE" = "$DEFAULT_BRANCH" ]
+                        then
+                            conclusion=skipped
+                            title="Not a pull request to $DEFAULT_BRANCH anymore"
+                            summary="This pull request now targets \`$BASE_REF\`: merge it as usual."
+                        else
+                            printf 'Pull request to %s: nothing to do\n' "$BASE_REF"
+                        fi
+                    elif [ "$HEAD_REPO" != "$REPO" ]
+                    then
+                        conclusion=failure
+                        title='Fork pull requests cannot be fast-forwarded'
+                        summary='Push the branch to this repository and open the pull request from it.'
+                    elif [[ $HEAD_REF != release/* ]]
+                    then
+                        conclusion=failure
+                        title="Only a release/* branch can be merged into $DEFAULT_BRANCH"
+                        summary="Retarget this pull request to the open release branch, or, for a hotfix, create \`release/x.y.(z+1)\` from the latest tag and target it."
+                    else
+                        conclusion=neutral
+                        title='Merge with a /fast-forward comment'
+                        summary="Comment \`/fast-forward\` (or \`/merge\`) on this pull request. The workflow checks the approvals, the CI and that \`$DEFAULT_BRANCH\` is an ancestor of \`$HEAD_REF\`, then moves \`$DEFAULT_BRANCH\` to it: same commits, same SHAs, same signatures, and the tag is the commit tested on staging. \`/fast-forward <sha>\` also checks that the head is still that commit. \"Rebase and merge\" is blocked on purpose: it rewrites every commit."
+                    fi
+
+                    {
+                        printf 'conclusion=%s\n' "$conclusion"
+                        printf 'title=%s\n' "$title"
+                        printf 'summary=%s\n' "$summary"
+                    } >> "$GITHUB_OUTPUT"
+
+    create-check:
+        needs: [ decide ]
+        if: ${{ needs.decide.outputs.conclusion != '' }}
+        # Holds the App key: only the default branch may use it (GITHUB_REF of pull_request_target)
+        environment: fast-forward
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-checks: write
+            -
+                name: Create the Fast-forward check run
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    PR: ${{ github.event.pull_request.number }}
+                    PR_URL: ${{ github.event.pull_request.html_url }}
+                    HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                    CONCLUSION: ${{ needs.decide.outputs.conclusion }}
+                    TITLE: ${{ needs.decide.outputs.title }}
+                    SUMMARY: ${{ needs.decide.outputs.summary }}
+                run: |
+                    set -euo pipefail
+
+                    jq -n \
+                        --arg sha "$HEAD_SHA" \
+                        --arg pr "$PR" \
+                        --arg url "$PR_URL" \
+                        --arg conclusion "$CONCLUSION" \
+                        --arg title "$TITLE" \
+                        --arg summary "$SUMMARY" \
+                        '{
+                            name: "Fast-forward",
+                            head_sha: $sha,
+                            external_id: $pr,
+                            details_url: $url,
+                            status: "completed",
+                            conclusion: $conclusion,
+                            output: { title: $title, summary: $summary }
+                        }' \
+                        | gh api -X POST "repos/$REPO/check-runs" --input - --jq '"Check run \(.id) created: \(.conclusion)"'

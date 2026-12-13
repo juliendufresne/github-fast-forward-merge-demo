@@ -1,0 +1,43 @@
+name: ci
+
+# Dummy CI, to test the CI gate of the fast-forward:
+# - fails when a file named FAIL exists (scenario S03);
+# - runs for 30 minutes when the pull request adds a file named SLOW (scenario S04). Only when
+#   the pull request adds it: a SLOW merged into __DEFAULT_BRANCH__ does not slow down every pull request.
+
+on:
+    pull_request:
+        types: [ opened, synchronize, reopened, ready_for_review ]
+
+permissions:
+    contents: read
+
+jobs:
+    test:
+        runs-on: ubuntu-latest
+        timeout-minutes: 45
+        steps:
+            -
+                uses: actions/checkout@v4
+                with:
+                    fetch-depth: 0
+            -
+                name: Fail when FAIL exists, wait when the pull request adds SLOW
+                env:
+                    BASE_SHA: ${{ github.event.pull_request.base.sha }}
+                    HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                run: |
+                    sleep 30
+
+                    if [ -e FAIL ]
+                    then
+                        printf '::error::The FAIL file is present\n'
+                        exit 1
+                    fi
+
+                    if git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qx SLOW
+                    then
+                        minutes=$(tr -dc '0-9' < SLOW)
+                        printf '::notice::The pull request adds SLOW: waiting %s minutes\n' "${minutes:=30}"
+                        sleep $(( minutes * 60 ))
+                    fi

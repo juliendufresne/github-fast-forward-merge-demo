@@ -1,0 +1,29 @@
+name: Create tag
+
+# Reusable job: creates and pushes the annotated tag of the revision.
+# Fails if the tag already exists. The caller grants `contents: write`.
+
+on:
+    workflow_call:
+        inputs:
+            revision:
+                description: 'The revision to tag (X.Y.Z)'
+                type: string
+                required: true
+
+jobs:
+    create-tag:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        permissions:
+            contents: write
+        steps:
+            -
+                uses: actions/checkout@v4
+            -
+                uses: rickstaa/action-create-tag@v1
+                with:
+                    force_push_tag: true
+                    tag: ${{ inputs.revision }}
+                    tag_exists_error: true
+                    message: "Release ${{ inputs.revision }}"

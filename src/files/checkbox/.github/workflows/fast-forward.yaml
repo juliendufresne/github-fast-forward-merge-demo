@@ -1,0 +1,135 @@
+name: Fast-forward
+
+# Merges a pull request release/* -> __DEFAULT_BRANCH__ by moving __DEFAULT_BRANCH__ to the release
+# head (fast-forward only), when someone ticks "Fast-forward now" in the App's comment (posted by
+# fast-forward-check.yaml): the tick edits the comment, which sends issue_comment edited.
+# The comment carries the head it was made for: a tick on a stale comment (the head moved since)
+# is refused, and the comment is made again for the current head.
+#
+# issue_comment runs the workflow of the default branch. The App is the only bypass actor of the
+# "Restrict updates" rule of __DEFAULT_BRANCH__: this workflow redoes the checks of the pull
+# request rules itself (.github/scripts/ff-lib.sh).
+
+on:
+    issue_comment:
+        types: [ edited ]
+
+permissions: {}
+
+jobs:
+    fast-forward:
+        # The box was just ticked, by a person, in a comment of a pull request that carries the marker
+        # (the author of the comment, the App, is checked in the step)
+        if: >-
+            ${{ github.event.issue.pull_request
+            && github.event.sender.type != 'Bot'
+            && startsWith(github.event.comment.body, '<!-- a14-fast-forward')
+            && contains(github.event.comment.body, '- [x] Fast-forward now')
+            && contains(github.event.changes.body.from, '- [ ] Fast-forward now') }}
+        # Holds the App key: only the default branch may use it (GITHUB_REF of issue_comment)
+        environment: fast-forward
+        # One run at a time per pull request, at the job level: a comment that is not a command must not
+        # replace a pending command (GitHub keeps one pending run per group). Two releases merged at
+        # the same time are safe: the move of the default branch is atomic (force=false).
+        concurrency:
+            group: fast-forward-${{ github.event.issue.number }}
+            cancel-in-progress: false
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            -
+                uses: actions/checkout@v4
+                with:
+                    ref: ${{ github.event.repository.default_branch }}
+                    sparse-checkout: .github/scripts
+                    persist-credentials: false
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-checks: write
+                    permission-contents: write
+                    permission-issues: write
+                    permission-pull-requests: write
+                    permission-workflows: write
+            -
+                name: Check and fast-forward
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+                    COMMENT_ID: ${{ github.event.comment.id }}
+                    COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+                    COMMENT_BODY: ${{ github.event.comment.body }}
+                    PR: ${{ github.event.issue.number }}
+                    CLICKER: ${{ github.event.sender.login }}
+                    FF_APP_ID: ${{ vars.FF_APP_ID }}
+                    REQUIRED_APPROVALS: ${{ vars.FF_REQUIRED_APPROVALS || '0' }}
+                    MERGERS: ${{ vars.FF_MERGERS }}
+                run: |
+                    set -euo pipefail
+                    . .github/scripts/ff-lib.sh
+
+                    nl=$'\n'
+
+                    # Someone may have copied the marker into a comment of their own
+                    if [ "$COMMENT_AUTHOR" != "${APP_SLUG}[bot]" ]
+                    then
+                        printf 'Comment of @%s, not of %s[bot]: ignored\n' "$COMMENT_AUTHOR" "$APP_SLUG"
+                        exit 0
+                    fi
+
+                    comment_sha=$(sed -n -E 's/^<!-- a14-fast-forward head=([0-9a-f]+) -->.*/\1/p' <<< "$COMMENT_BODY" | head -1)
+
+                    # report <conclusion> <title> <summary> <checkbox yes|no>: completes the check run, and
+                    # rewrites the App's comment for the current head: with the checkbox (unticked) when a new
+                    # tick can succeed without a new push, without it otherwise
+                    report() {
+                        local body
+
+                        ff_complete_check "$1" "$2" "$3"
+                        body="<!-- a14-fast-forward head=$HEAD_SHA -->${nl}**Fast-forward** \`$HEAD_REF\` into \`$BASE_REF\`.${nl}${nl}"
+
+                        if [ "$4" = yes ]
+                        then
+                            body+="- [ ] Fast-forward now${nl}${nl}"
+                        fi
+
+                        body+="**$2** (@$CLICKER, $(date -u +'%Y-%m-%d %H:%M UTC')):${nl}${nl}$3"
+                        gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$body" --silent
+                    }
+
+                    # refuse <retry yes|no>: yes keeps the checkbox (neutral check run), no removes it (failure)
+                    refuse() {
+                        local conclusion=failure
+
+                        if [ "$1" = yes ]
+                        then
+                            conclusion=neutral
+                        fi
+
+                        report "$conclusion" 'Fast-forward refused' "$FF_REASONS" "$1"
+                        printf '::error::%s\n' "$(tr '\n' ' ' <<< "$FF_REASONS")"
+                        exit 1
+                    }
+
+                    printf 'Box ticked by @%s on #%s\n' "$CLICKER" "$PR"
+
+                    ff_load_pr "$PR"
+
+                    if [ -n "$comment_sha" ] && [ "$comment_sha" != "$HEAD_SHA" ]
+                    then
+                        FF_REASONS=''
+                        ff_reason "The pull request head moved since this comment was made for \`$comment_sha\`: check the new commits, then tick the box again."
+                        refuse yes
+                    fi
+
+                    ff_gate || refuse no
+                    ff_conditions "$CLICKER" || refuse "$FF_RETRY"
+                    ff_move || refuse no
+
+                    report success 'Fast-forwarded' "\`$BASE_REF\` moved from \`$BASE_SHA\` to \`$HEAD_SHA\`, requested by @$CLICKER. Approvals: $FF_APPROVALS (reviewDecision $FF_DECISION)." no
+                    ff_wait_merged

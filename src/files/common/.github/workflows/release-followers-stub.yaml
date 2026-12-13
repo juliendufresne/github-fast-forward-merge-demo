@@ -1,0 +1,48 @@
+name: Release followers (stub)
+
+# Stub of milestone-release.yaml and jira-release.yaml (Simplis-fr/cicd): same triggers and
+# same conditions as their resolve-event job for a release, logged instead of acted upon.
+
+on:
+    push:
+        tags: [ '[0-9]*.[0-9]*.[0-9]*' ]
+    workflow_run:
+        workflows: [ 'Tag and Release' ]
+        types: [ completed ]
+
+permissions: {}
+
+jobs:
+    log:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            -
+                env:
+                    EVENT: ${{ github.event_name }}
+                    REF: ${{ github.ref }}
+                    ACTOR: ${{ github.actor }}
+                    CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+                    RUN_EVENT: ${{ github.event.workflow_run.event }}
+                    RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+                    RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+                    REPOSITORY: ${{ github.repository }}
+                run: |
+                    printf 'event=%s ref=%s actor=%s\n' "$EVENT" "$REF" "$ACTOR"
+
+                    case $EVENT in
+                        push)
+                            printf 'milestone-release would create the next release branch from tag %s\n' "${REF#refs/tags/}"
+                            printf 'jira-release has no tag trigger: it would do nothing\n'
+                        ;;
+                        workflow_run)
+                            printf 'conclusion=%s run_event=%s run_branch=%s\n' "$CONCLUSION" "$RUN_EVENT" "$RUN_BRANCH"
+
+                            if [ "$CONCLUSION" = success ] && [ "$RUN_EVENT" = pull_request ] && [[ $RUN_BRANCH == release/* ]] && [ "$RUN_REPOSITORY" = "$REPOSITORY" ]
+                            then
+                                printf 'milestone-release would create the next release of %s, jira-release would move its issues to "A tester"\n' "$RUN_BRANCH"
+                            else
+                                printf 'milestone-release and jira-release would ignore this run\n'
+                            fi
+                        ;;
+                    esac

@@ -1,0 +1,65 @@
+name: Resolve revision
+
+# Reusable job: derives the revision, the environment and the branch type from
+# the branch (the head branch of a pull request, the pushed branch otherwise).
+#
+#   master     -> revision of the last merge, environment prod
+#   release/*  -> revision X.Y.Z of the branch,  environment staging
+#   others     -> branch name with `/` replaced by `_`, environment test
+
+on:
+    workflow_call:
+        outputs:
+            revision:
+                description: 'The revision of the branch'
+                value: ${{ jobs.resolve-revision.outputs.revision }}
+            environment:
+                description: 'The environment'
+                value: ${{ jobs.resolve-revision.outputs.environment }}
+            branch-type:
+                description: 'The branch type'
+                value: ${{ jobs.resolve-revision.outputs.branch-type }}
+
+jobs:
+    resolve-revision:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        outputs:
+            revision: ${{ steps.init.outputs.revision }}
+            environment: ${{ steps.init.outputs.environment }}
+            branch-type: ${{ steps.init.outputs.branch-type }}
+        steps:
+            -
+                uses: actions/checkout@v4
+                with:
+                    fetch-depth: 10
+            -
+                id: init
+                name: Setup environment
+                run: |
+                    branch=${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}
+                    branchType=${branch%%/*}
+
+                    case $branchType in
+                        master)
+                            revision=$(git log --first-parent --merges -1 --oneline | cat | grep -oE '([0-9]+\.[0-9]+\.[0-9]+)' | sed 's|/||g')
+                            environment=prod
+                        ;;
+                        release)
+                            revision=$(echo "$branch" | grep -oE '([0-9]+\.[0-9]+\.[0-9]+)' | sed 's|/||g')
+                            environment=staging
+                        ;;
+                        *)
+                            revision=${branch//\//_}
+                            environment='test'
+                        ;;
+                    esac
+
+                    echo "Store revision \"$revision\""
+                    echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+                    echo "Store environment \"$environment\""
+                    echo "environment=$environment" >> "$GITHUB_OUTPUT"
+
+                    echo "Store branch type \"$branchType\""
+                    echo "branch-type=$branchType" >> "$GITHUB_OUTPUT"

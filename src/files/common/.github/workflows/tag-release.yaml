@@ -1,0 +1,63 @@
+name: Tag and Release
+
+# Reusable workflow: the whole "tag and release" pipeline of a repository, one
+# reusable job per step.
+#
+# 1. resolve-revision: revision X.Y.Z, from the merged `release/X.Y.Z` branch.
+# 2. create-tag:       annotated tag, fails if it already exists.
+# 3. build-changelog:  changelog of the commits since the previous tag.
+# 4. publish-release:  GitHub Release whose notes are that changelog.
+# 5. close-milestone:  optionally closes the milestone named after the revision.
+#
+# POC copy of Simplis-fr/cicd: the jobs are the local copies.
+
+on:
+    workflow_call:
+        inputs:
+            close-milestone:
+                description: 'Close the milestone named after the revision'
+                type: boolean
+                required: false
+                default: false
+        outputs:
+            version:
+                description: 'The version that was tagged and released'
+                value: ${{ jobs.resolve-revision.outputs.revision }}
+
+jobs:
+    resolve-revision:
+        uses: ./.github/workflows/job-resolve-revision.yaml
+
+    create-tag:
+        needs: [ resolve-revision ]
+        uses: ./.github/workflows/job-create-tag.yaml
+        permissions:
+            contents: write
+        with:
+            revision: ${{ needs.resolve-revision.outputs.revision }}
+
+    build-changelog:
+        needs: [ resolve-revision, create-tag ]
+        uses: ./.github/workflows/job-build-changelog.yaml
+        permissions:
+            contents: read
+        with:
+            revision: ${{ needs.resolve-revision.outputs.revision }}
+
+    publish-release:
+        needs: [ resolve-revision, build-changelog ]
+        uses: ./.github/workflows/job-publish-release.yaml
+        permissions:
+            contents: write
+        with:
+            revision: ${{ needs.resolve-revision.outputs.revision }}
+            changes: ${{ needs.build-changelog.outputs.changes }}
+
+    close-milestone:
+        if: ${{ inputs.close-milestone }}
+        needs: [ resolve-revision, create-tag ]
+        uses: ./.github/workflows/job-close-milestone.yaml
+        permissions:
+            issues: write
+        with:
+            revision: ${{ needs.resolve-revision.outputs.revision }}

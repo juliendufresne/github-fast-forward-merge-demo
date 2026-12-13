@@ -1,0 +1,78 @@
+name: Demo scenarios
+
+# DEMO ONLY - NOT PART OF THE RELEASE FLOW.
+#
+# Recreates the demo scenarios (pull requests and issues labelled demo-scenario) that are
+# missing or were used, and rebases the ones that must stay up to date with __DEFAULT_BRANCH__.
+# It runs `./__SCRIPT__ scenarios --local` with the App token, so that:
+# - the pushes trigger the CI (a push with GITHUB_TOKEN would not);
+# - the scenario pull requests are authored by the App, and the person testing can approve them.
+#
+# Triggers:
+# - workflow_dispatch: `./__SCRIPT__ scenarios` runs it, or Actions > Demo scenarios > Run workflow;
+# - a demo pull request was merged, or closed by a person: the `dispatch` job runs it again from
+#   __DEFAULT_BRANCH__ (pull_request_target runs from the base branch, which may be a release
+#   branch, and only __DEFAULT_BRANCH__ may use the App key of the fast-forward environment).
+#   The pull requests that this workflow closes itself (closed by the App, not merged) are ignored.
+
+on:
+    workflow_dispatch:
+    pull_request_target:
+        types: [ closed ]
+
+permissions: {}
+
+jobs:
+    dispatch:
+        if: >-
+            ${{ github.event_name == 'pull_request_target'
+            && contains(github.event.pull_request.labels.*.name, 'demo-scenario')
+            && (github.event.pull_request.merged || github.event.sender.type != 'Bot') }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            actions: write
+        steps:
+            -
+                env:
+                    GH_TOKEN: ${{ github.token }}
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    PR: ${{ github.event.pull_request.number }}
+                run: |
+                    printf 'Demo pull request #%s closed: recreating the scenarios\n' "$PR"
+                    gh workflow run demo-scenarios.yaml --repo "$REPO" --ref "$DEFAULT_BRANCH"
+
+    scenarios:
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        concurrency:
+            group: demo-scenarios
+            cancel-in-progress: false
+        # Holds the App key: only the default branch may use it
+        environment: fast-forward
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-checks: read
+                    permission-contents: write
+                    permission-issues: write
+                    permission-pull-requests: write
+                    permission-workflows: write
+            -
+                uses: actions/checkout@v4
+                with:
+                    ref: ${{ github.event.repository.default_branch }}
+                    persist-credentials: false
+            -
+                name: Recreate the missing or used scenarios
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    FF_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+                    FF_REQUIRED_APPROVALS: ${{ vars.FF_REQUIRED_APPROVALS || '0' }}
+                run: ./__SCRIPT__ scenarios --local

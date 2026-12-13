@@ -1,0 +1,37 @@
+name: Publish release
+
+# Reusable job: creates the GitHub Release of an existing tag, with the changelog
+# as notes. The caller grants `contents: write`.
+
+on:
+    workflow_call:
+        inputs:
+            revision:
+                description: 'The tagged revision (X.Y.Z)'
+                type: string
+                required: true
+            changes:
+                description: 'The changelog, used as the notes of the release'
+                type: string
+                required: false
+                default: ''
+
+jobs:
+    publish-release:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        permissions:
+            contents: write
+        steps:
+            -
+                uses: ncipollo/release-action@v1.12.0
+                with:
+                    allowUpdates: true
+                    draft: false
+                    makeLatest: true
+                    name: ${{ inputs.revision }}
+                    body: ${{ inputs.changes }}
+                    tag: ${{ inputs.revision }}
+                    token: ${{ github.token }}
+                    updateOnlyUnreleased: true
+                    generateReleaseNotes: true

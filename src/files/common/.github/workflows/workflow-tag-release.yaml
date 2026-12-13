@@ -1,0 +1,24 @@
+name: Tag and Release
+
+# A pull request release/X.Y.Z -> __DEFAULT_BRANCH__ was merged (GitHub marks it as merged when the
+# fast-forward moves __DEFAULT_BRANCH__ to its head): tags X.Y.Z, publishes the release and closes
+# the milestone X.Y.Z. The fast-forward does not tag anything itself.
+
+on:
+    pull_request:
+        branches: [ __DEFAULT_BRANCH__ ]
+        types: [ closed ]
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+    cancel-in-progress: true
+
+jobs:
+    tag-and-release:
+        if: ${{ github.event.pull_request.merged && startsWith(github.head_ref, 'release/') }}
+        uses: ./.github/workflows/tag-release.yaml
+        permissions:
+            contents: write
+            issues: write
+        with:
+            close-milestone: true

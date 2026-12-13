@@ -1,0 +1,39 @@
+name: Build changelog
+
+# Reusable job: builds the changelog of the commits between the previous tag and
+# the tag of the revision (which must already exist). Nothing is written to the
+# repository.
+
+on:
+    workflow_call:
+        inputs:
+            revision:
+                description: 'The tagged revision (X.Y.Z)'
+                type: string
+                required: true
+        outputs:
+            changes:
+                description: 'The changelog of the revision'
+                value: ${{ jobs.build-changelog.outputs.changes }}
+
+jobs:
+    build-changelog:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        permissions:
+            contents: read
+        outputs:
+            changes: ${{ steps.changelog.outputs.changes }}
+        steps:
+            -
+                uses: actions/checkout@v4
+                with:
+                    fetch-depth: 0
+            -
+                id: changelog
+                name: Build the changelog
+                uses: requarks/changelog-action@v1
+                with:
+                    token: ${{ github.token }}
+                    tag: ${{ inputs.revision }}
+                    writeToFile: false

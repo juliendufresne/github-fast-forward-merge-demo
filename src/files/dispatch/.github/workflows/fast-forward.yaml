@@ -1,0 +1,171 @@
+name: Fast-forward
+run-name: Fast-forward ${{ inputs.release }} into ${{ github.event.repository.default_branch }} (@${{ github.triggering_actor }})
+
+# Merges the open pull request release/X.Y.Z -> __DEFAULT_BRANCH__ by moving __DEFAULT_BRANCH__ to the
+# release head (fast-forward only), when someone runs this workflow from Actions > Fast-forward >
+# Run workflow, from __DEFAULT_BRANCH__, with the release: `X.Y.Z` or `release/X.Y.Z` (a
+# workflow_dispatch input cannot list the branches).
+#
+# The run fails (red) when the fast-forward is refused: its summary, and a comment on the pull
+# request, give every reason. The tag is created by the Tag and Release workflow, when GitHub
+# marks the pull request as merged.
+#
+# The App is the only bypass actor of the "Restrict updates" rule of __DEFAULT_BRANCH__: this
+# workflow redoes the checks of the pull request rules itself (.github/scripts/ff-lib.sh).
+
+on:
+    workflow_dispatch:
+        inputs:
+            release:
+                description: 'Release to merge into the default branch: X.Y.Z or release/X.Y.Z'
+                type: string
+                required: true
+
+permissions: {}
+
+jobs:
+    # No environment here: a run from another branch is refused with a clear message, instead of
+    # the environment's "branch not allowed to deploy"
+    validate:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        outputs:
+            version: ${{ steps.validate.outputs.version }}
+        steps:
+            -
+                id: validate
+                env:
+                    INPUT: ${{ inputs.release }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                run: |
+                    set -euo pipefail
+
+                    if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]
+                    then
+                        printf '### Fast-forward refused\n\nRun this workflow from `%s` (*Use workflow from*), not from `%s`.\n' "$DEFAULT_BRANCH" "$GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+                        printf '::error::Run this workflow from %s, not from %s\n' "$DEFAULT_BRANCH" "$GITHUB_REF_NAME"
+                        exit 1
+                    fi
+
+                    input=$(tr -d '[:space:]' <<< "$INPUT")
+
+                    if [[ ! $input =~ ^(release/)?([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+                    then
+                        printf '### Fast-forward refused\n\n`%s` is not a release: enter `X.Y.Z` or `release/X.Y.Z`.\n' "$INPUT" >> "$GITHUB_STEP_SUMMARY"
+                        printf '::error::%s is not a release: enter X.Y.Z or release/X.Y.Z\n' "$INPUT"
+                        exit 1
+                    fi
+
+                    printf 'version=%s\n' "${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+
+    fast-forward:
+        needs: [ validate ]
+        # Holds the App key: only the default branch may use it
+        environment: fast-forward
+        # One run at a time per release, at the job level: a comment that is not a command must not
+        # replace a pending command (GitHub keeps one pending run per group). Two releases merged at
+        # the same time are safe: the move of the default branch is atomic (force=false).
+        concurrency:
+            group: fast-forward-${{ inputs.release }}
+            cancel-in-progress: false
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            -
+                uses: actions/checkout@v4
+                with:
+                    ref: ${{ github.event.repository.default_branch }}
+                    sparse-checkout: .github/scripts
+                    persist-credentials: false
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-checks: write
+                    permission-contents: write
+                    permission-issues: write
+                    permission-pull-requests: write
+                    permission-workflows: write
+            -
+                name: Check and fast-forward
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    VERSION: ${{ needs.validate.outputs.version }}
+                    CLICKER: ${{ github.triggering_actor }}
+                    RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+                    FF_APP_ID: ${{ vars.FF_APP_ID }}
+                    REQUIRED_APPROVALS: ${{ vars.FF_REQUIRED_APPROVALS || '0' }}
+                    MERGERS: ${{ vars.FF_MERGERS }}
+                run: |
+                    set -euo pipefail
+                    . .github/scripts/ff-lib.sh
+
+                    nl=$'\n'
+                    branch="release/$VERSION"
+                    PR_NUMBER=''
+
+                    comment() {
+                        if [ -n "$PR_NUMBER" ]
+                        then
+                            gh api "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$1${nl}${nl}[Run]($RUN_URL) of Actions > Fast-forward with \`$VERSION\`, by @$CLICKER." --silent
+                        fi
+                    }
+
+                    # refuse <retry yes|no>: neutral check run (grey) when a new run can succeed without a push, failure otherwise
+                    refuse() {
+                        local conclusion=failure
+
+                        if [ "$1" = yes ]
+                        then
+                            conclusion=neutral
+                        fi
+
+                        if [ -n "$PR_NUMBER" ]
+                        then
+                            ff_complete_check "$conclusion" 'Fast-forward refused' "Requested by @$CLICKER ([run]($RUN_URL)):${nl}${nl}$FF_REASONS"
+                        else
+                            printf '### Fast-forward refused\n\n%s\n' "$FF_REASONS" >> "$GITHUB_STEP_SUMMARY"
+                        fi
+
+                        comment "**Fast-forward refused** (requested by @$CLICKER):${nl}${nl}$FF_REASONS"
+                        printf '::error::%s\n' "$(tr '\n' ' ' <<< "$FF_REASONS")"
+                        exit 1
+                    }
+
+                    printf 'Fast-forward %s requested by @%s\n' "$branch" "$CLICKER"
+
+                    if ! gh api "repos/$REPO/git/ref/heads/$branch" --silent 2>/dev/null
+                    then
+                        ff_reason "There is no branch \`$branch\`."
+                        refuse no
+                    fi
+
+                    # The pull request release/X.Y.Z -> default branch: the open one, else the merged one (already merged)
+                    pulls=$(gh api "repos/$REPO/pulls?state=all&head=${REPO%/*}:$branch&base=$DEFAULT_BRANCH&per_page=100")
+                    open=$(jq -r '[.[] | select(.state == "open")][0].number // empty' <<< "$pulls")
+                    merged=$(jq -r '[.[] | select(.merged_at != null)][0].number // empty' <<< "$pulls")
+
+                    if [ -z "$open" ]
+                    then
+                        if [ -n "$merged" ]
+                        then
+                            ff_reason "\`$branch\` is already merged into \`$DEFAULT_BRANCH\` (#$merged)."
+                        else
+                            ff_reason "There is no open pull request \`$branch\` -> \`$DEFAULT_BRANCH\`: open one first (the approvals and the conversations are checked on it)."
+                        fi
+
+                        refuse no
+                    fi
+
+                    ff_load_pr "$open"
+                    ff_gate || refuse no
+                    ff_conditions "$CLICKER" || refuse "$FF_RETRY"
+                    ff_move || refuse no
+
+                    ff_complete_check success 'Fast-forwarded' "\`$BASE_REF\` moved from \`$BASE_SHA\` to \`$HEAD_SHA\`, requested by @$CLICKER ([run]($RUN_URL)). Approvals: $FF_APPROVALS (reviewDecision $FF_DECISION)."
+                    comment "**Fast-forwarded**: \`$BASE_REF\` moved from \`${BASE_SHA:0:7}\` to \`${HEAD_SHA:0:7}\` (the head of \`$HEAD_REF\`, same commits, same SHAs)."
+                    ff_wait_merged

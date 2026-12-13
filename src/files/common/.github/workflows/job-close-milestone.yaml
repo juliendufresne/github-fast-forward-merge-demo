@@ -1,0 +1,26 @@
+name: Close milestone
+
+# Reusable job: closes the milestone named after the revision.
+# The caller grants `issues: write`.
+
+on:
+    workflow_call:
+        inputs:
+            revision:
+                description: 'The revision, name of the milestone (X.Y.Z)'
+                type: string
+                required: true
+
+jobs:
+    close-milestone:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        permissions:
+            issues: write
+        steps:
+            -
+                uses: Akkjon/close-milestone@v2.2.0
+                env:
+                    GITHUB_TOKEN: ${{ github.token }}
+                with:
+                    milestone_name: ${{ inputs.revision }}

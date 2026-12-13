@@ -1,0 +1,159 @@
+name: Fast-forward check
+
+# On a pull request release/* -> __DEFAULT_BRANCH__: creates the "Fast-forward" check run, neutral (grey), and
+# posts (or resets) the App's comment with the "Fast-forward now" checkbox: ticking it edits the
+# comment, which triggers fast-forward.yaml (issue_comment edited). A check run button would not:
+# requested_action is only sent to the App that created the check run, never to GitHub Actions.
+# Merging into __DEFAULT_BRANCH__ is blocked by the "Restrict updates" rule, not by this check.
+# On any other pull request to __DEFAULT_BRANCH__: a failing check run without the checkbox comment (it can never be merged).
+# A pull request retargeted from __DEFAULT_BRANCH__ to another branch: the check run is completed as skipped.
+# Pull requests to other branches (features into a release) get nothing.
+# Created with the App token, so that fast-forward.yaml can tell the App's comment from a copy.
+# pull_request_target runs the workflow of the default branch, and nothing of the pull request
+# is checked out.
+
+on:
+    pull_request_target:
+        types: [ opened, reopened, synchronize, edited, ready_for_review ]
+
+concurrency:
+    group: fast-forward-check-${{ github.event.pull_request.number }}
+    cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+    # No environment here, so that the pull requests that get no check run create no deployment
+    decide:
+        if: ${{ github.event.action != 'edited' || github.event.changes.base != null }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        outputs:
+            conclusion: ${{ steps.decide.outputs.conclusion }}
+            button: ${{ steps.decide.outputs.button }}
+            title: ${{ steps.decide.outputs.title }}
+            summary: ${{ steps.decide.outputs.summary }}
+        steps:
+            -
+                id: decide
+                env:
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    ACTION: ${{ github.event.action }}
+                    FROM_BASE: ${{ github.event.changes.base.ref.from }}
+                    HEAD_REF: ${{ github.event.pull_request.head.ref }}
+                    HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+                    BASE_REF: ${{ github.event.pull_request.base.ref }}
+                run: |
+                    set -euo pipefail
+
+                    conclusion=''
+                    button=no
+                    title=''
+                    summary=''
+
+                    if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]
+                    then
+                        if [ "$ACTION" = edited ] && [ "$FROM_BASE" = "$DEFAULT_BRANCH" ]
+                        then
+                            conclusion=skipped
+                            title="Not a pull request to $DEFAULT_BRANCH anymore"
+                            summary="This pull request now targets \`$BASE_REF\`: merge it as usual."
+                        else
+                            printf 'Pull request to %s: nothing to do\n' "$BASE_REF"
+                        fi
+                    elif [ "$HEAD_REPO" != "$REPO" ]
+                    then
+                        conclusion=failure
+                        title='Fork pull requests cannot be fast-forwarded'
+                        summary='Push the branch to this repository and open the pull request from it.'
+                    elif [[ $HEAD_REF != release/* ]]
+                    then
+                        conclusion=failure
+                        title="Only a release/* branch can be merged into $DEFAULT_BRANCH"
+                        summary="Retarget this pull request to the open release branch, or, for a hotfix, create \`release/x.y.(z+1)\` from the latest tag and target it."
+                    else
+                        conclusion=neutral
+                        button=yes
+                        title='Merge with the Fast-forward now checkbox'
+                        summary="Tick **Fast-forward now** in the comment of the Fast-forward App, in the Conversation tab. It checks the approvals, the CI and that \`$DEFAULT_BRANCH\` is an ancestor of \`$HEAD_REF\`, then moves \`$DEFAULT_BRANCH\` to it: same commits, same SHAs, same signatures, and the tag is the commit tested on staging. \"Rebase and merge\" is blocked on purpose: it rewrites every commit."
+                    fi
+
+                    {
+                        printf 'conclusion=%s\n' "$conclusion"
+                        printf 'button=%s\n' "$button"
+                        printf 'title=%s\n' "$title"
+                        printf 'summary=%s\n' "$summary"
+                    } >> "$GITHUB_OUTPUT"
+
+    create-check:
+        needs: [ decide ]
+        if: ${{ needs.decide.outputs.conclusion != '' }}
+        # Holds the App key: only the default branch may use it (GITHUB_REF of pull_request_target)
+        environment: fast-forward
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-checks: write
+                    permission-pull-requests: write
+            -
+                name: Create the Fast-forward check run
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    PR: ${{ github.event.pull_request.number }}
+                    PR_URL: ${{ github.event.pull_request.html_url }}
+                    HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                    HEAD_REF: ${{ github.event.pull_request.head.ref }}
+                    BASE_REF: ${{ github.event.pull_request.base.ref }}
+                    APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+                    CONCLUSION: ${{ needs.decide.outputs.conclusion }}
+                    BUTTON: ${{ needs.decide.outputs.button }}
+                    TITLE: ${{ needs.decide.outputs.title }}
+                    SUMMARY: ${{ needs.decide.outputs.summary }}
+                run: |
+                    set -euo pipefail
+
+                    jq -n \
+                        --arg sha "$HEAD_SHA" \
+                        --arg pr "$PR" \
+                        --arg url "$PR_URL" \
+                        --arg conclusion "$CONCLUSION" \
+                        --arg title "$TITLE" \
+                        --arg summary "$SUMMARY" \
+                        '{
+                            name: "Fast-forward",
+                            head_sha: $sha,
+                            external_id: $pr,
+                            details_url: $url,
+                            status: "completed",
+                            conclusion: $conclusion,
+                            output: { title: $title, summary: $summary }
+                        }' \
+                        | gh api -X POST "repos/$REPO/check-runs" --input - --jq '"Check run \(.id) created: \(.conclusion)"'
+
+                    if [ "$BUTTON" != yes ]
+                    then
+                        exit 0
+                    fi
+
+                    # The comment with the checkbox: one per pull request, reset on every new head.
+                    # The marker carries the head it was made for: fast-forward.yaml refuses a stale one.
+                    body=$(printf '<!-- a14-fast-forward head=%s -->\n**Fast-forward** `%s` into `%s`: `%s` moves to the release head, same commits, same SHAs, same signatures, and the tag is the commit tested on staging. "Rebase and merge" is blocked on purpose: it rewrites every commit.\n\n- [ ] Fast-forward now\n\nTicking the box checks the approvals, the CI and that `%s` is an ancestor of `%s`, then merges. Head: `%s`.\n' \
+                        "$HEAD_SHA" "$HEAD_REF" "$BASE_REF" "$BASE_REF" "$BASE_REF" "$HEAD_REF" "$HEAD_SHA")
+                    comment=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+                        --jq ".[] | select(.user.login == \"${APP_SLUG}[bot]\" and (.body | startswith(\"<!-- a14-fast-forward\"))) | .id" | head -1)
+
+                    if [ -n "$comment" ]
+                    then
+                        gh api -X PATCH "repos/$REPO/issues/comments/$comment" -f body="$body" --silent
+                        printf 'Comment %s reset\n' "$comment"
+                    else
+                        gh api "repos/$REPO/issues/$PR/comments" -f body="$body" --jq '"Comment \(.id) created"'
+                    fi
